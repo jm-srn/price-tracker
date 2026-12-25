@@ -60,6 +60,21 @@ MOBILE_HEADERS = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
 }
 
+# Desktop & social-preview headers to prevent Shopee from bouncing to its mobile app/login wall
+DESKTOP_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "en-PH,en-US;q=0.9,en;q=0.8",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+}
+
+SOCIAL_PREVIEW_HEADERS = {
+    "User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+    "Accept-Language": "en-PH,en;q=0.9",
+}
+
 # In-memory cache for live exchange rates (value = how many PHP per 1 unit of foreign currency)
 FALLBACK_RATES_TO_PHP: Dict[str, float] = {
     "PHP": 1.0,
@@ -241,24 +256,55 @@ async def fetch_page_and_resolve(short_url: str) -> Tuple[str, str]:
     """
     Follows HTTP redirects to convert short mobile links into full product URLs
     and returns both the resolved URL and the initial HTML content.
+    Unwraps Shopee login-wall redirects (?next=...) to recover the real product URL.
     """
     resolved_url = short_url
     html_text = ""
+
+    # Use desktop headers for Shopee short links to avoid iOS app-download/homepage bounces
+    is_shopee_link = any(k in short_url.lower() for k in ("shopee.", "shp.ee"))
+    headers = DESKTOP_HEADERS if is_shopee_link else MOBILE_HEADERS
 
     try:
         async with httpx.AsyncClient(
             follow_redirects=True,
             timeout=12.0,
-            headers=MOBILE_HEADERS,
+            headers=headers,
         ) as client:
             response = await client.get(short_url)
             resolved_url = str(response.url)
-            if response.status_code == 200:
+
+            # Unwrap Shopee's /buyer/login?next=... redirect to recover the real product URL
+            if "shopee." in resolved_url.lower() and "/buyer/login" in resolved_url.lower():
+                parsed = urllib.parse.urlparse(resolved_url)
+                next_urls = urllib.parse.parse_qs(parsed.query).get("next")
+                if next_urls:
+                    resolved_url = urllib.parse.unquote(next_urls[0])
+            elif response.status_code == 200:
                 html_text = response.text
     except httpx.HTTPError:
         pass
 
     return resolved_url, html_text
+
+
+async def fetch_shopee_preview(canonical_url: str) -> str:
+    """
+    Attempts to fetch Shopee's link-preview OpenGraph HTML (used by Messenger/WhatsApp)
+    which often exposes the real product title and price without triggering a login wall.
+    """
+    try:
+        async with httpx.AsyncClient(
+            follow_redirects=True,
+            timeout=10.0,
+            headers=SOCIAL_PREVIEW_HEADERS,
+        ) as client:
+            resp = await client.get(canonical_url)
+            if resp.status_code == 200 and "Shop Online with Promos" not in resp.text:
+                return resp.text
+    except httpx.HTTPError:
+        pass
+    return ""
 
 
 async def fetch_via_scraperapi(target_url: str, platform: str) -> str:
@@ -274,9 +320,10 @@ async def fetch_via_scraperapi(target_url: str, platform: str) -> str:
         "url": target_url,
         "render": "true",
     }
-    # Use a Philippine IP for Shopee/Lazada so prices load in PHP
+    # Use a Philippine desktop session for Shopee/Lazada so prices load in PHP
     if platform in ("Shopee", "Lazada"):
         params["country_code"] = "ph"
+        params["device_type"] = "desktop"
 
     proxy_url = f"https://api.scraperapi.com/?{urllib.parse.urlencode(params)}"
     try:
@@ -807,6 +854,14 @@ async def check_price(payload: ShareRequest):
         # 3. Identify platform, product ID, and native currency
         platform, product_id, default_currency = identify_platform_and_id(resolved_url, raw_text)
 
+        # Build a clean canonical product URL for Shopee so we never scrape the homepage/login wall
+        canonical_url = resolved_url
+        if platform == "Shopee" and "_" in product_id:
+            shop_id, item_id = product_id.split("_", 1)
+            if shop_id.isdigit() and item_id.isdigit():
+                canonical_url = f"https://shopee.ph/product/{shop_id}/{item_id}"
+                resolved_url = canonical_url
+
         # 4. Extract real title, raw live price, and detected currency
         title, raw_price, detected_currency, price_source = extract_live_product_info(
             html_text=html_text,
@@ -816,14 +871,26 @@ async def check_price(payload: ShareRequest):
             default_currency=default_currency,
         )
 
+        # 4a. For Shopee, try the fast social-preview metadata first if price wasn't found
+        if raw_price is None and platform == "Shopee":
+            preview_html = await fetch_shopee_preview(canonical_url)
+            if preview_html:
+                title, raw_price, detected_currency, price_source = extract_live_product_info(
+                    html_text=preview_html,
+                    raw_text=raw_text,
+                    platform=platform,
+                    product_id=product_id,
+                    default_currency=default_currency,
+                )
+
         # 4b. If no price was found yet and ScraperAPI is configured, retry with JS rendering
         if raw_price is None and SCRAPER_API_KEY and extracted_url:
-            # Avoid sending a captcha/login redirect URL to ScraperAPI; use original link instead
-            target_url = (
-                extracted_url
-                if any(w in resolved_url.lower() for w in ("verify", "captcha", "login"))
-                else resolved_url
-            )
+            # Avoid sending a captcha/login redirect URL to ScraperAPI; use canonical or original link
+            if any(w in canonical_url.lower() for w in ("verify", "captcha", "login")):
+                target_url = extracted_url
+            else:
+                target_url = canonical_url
+
             rendered_html = await fetch_via_scraperapi(target_url, platform)
             if rendered_html:
                 title, raw_price, detected_currency, price_source = extract_live_product_info(
