@@ -1,123 +1,35 @@
-"""
-iPhone 13 Price History Tracker - Phase 1 Backend (FastAPI)
-===========================================================
-Supports: Shopee, Lazada, Taobao (including Taokouling), and Pinduoduo.
-
-Quick Start:
-    1. Install dependencies:
-       pip install fastapi uvicorn httpx pydantic
-
-    2. Run the server:
-       uvicorn main:app --host 0.0.0.0 --port 8000 --reload
-
-    3. Test interactive API docs in your browser:
-       http://localhost:8000/docs
-"""
-
+# ... existing code ...
 import hashlib
+import html
 import json
-import random
+import os
 import re
 import sqlite3
 import urllib.parse
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 
 import httpx
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import RedirectResponse
-from pydantic import BaseModel, Field
-
-# =============================================================================
-# 1. APP & DATABASE CONFIGURATION
-# =============================================================================
-
+# ... existing code ...
 app = FastAPI(
     title="iPhone Price History Tracker API",
-    description="Parses share links from Shopee, Lazada, Taobao, and Pinduoduo and returns price history charts.",
-    version="1.0.0",
+    description="Parses share links from Shopee, Lazada, Taobao, and Pinduoduo and tracks real live prices.",
+    version="2.0.0",
 )
 
 DB_PATH = "price_tracker.db"
 
+# Optional environment variables you can add in Render later:
+# - SCRAPER_API_KEY: Free key from scraperapi.com to bypass Shopee/Lazada anti-bot blocks
+# - NTFY_TOPIC: A secret channel name on ntfy.sh to send huge discount alerts to you & your wife
+# - DISCOUNT_ALERT_PERCENT: Minimum % price drop to trigger an alert (default: 15%)
+SCRAPER_API_KEY = os.getenv("SCRAPER_API_KEY", "").strip()
+NTFY_TOPIC = os.getenv("NTFY_TOPIC", "").strip()
+DISCOUNT_ALERT_PERCENT = float(os.getenv("DISCOUNT_ALERT_PERCENT", "15"))
+
 # Realistic mobile headers to help unshorten mobile app share links reliably
-MOBILE_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
-        "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
-    ),
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "en-US,en;q=0.9,zh-CN;q=0.8,zh;q=0.7",
-}
-
-
-@contextmanager
-def get_db():
-    """Context manager for safe SQLite database connections."""
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    try:
-        yield conn
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-
-
-def init_db() -> None:
-    """Initializes the local SQLite database tables if they do not exist."""
-    with get_db() as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS products (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                platform TEXT NOT NULL,
-                product_id TEXT NOT NULL,
-                title TEXT,
-                resolved_url TEXT,
-                currency TEXT DEFAULT 'PHP',
-                created_at TEXT NOT NULL,
-                UNIQUE(platform, product_id)
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS price_history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                product_db_id INTEGER NOT NULL,
-                price REAL NOT NULL,
-                recorded_at TEXT NOT NULL,
-                FOREIGN KEY(product_db_id) REFERENCES products(id)
-            )
-            """
-        )
-
-
-# Initialize database tables when the server starts
-init_db()
-
-
-# =============================================================================
-# 2. REQUEST & RESPONSE MODELS
-# =============================================================================
-
-class ShareRequest(BaseModel):
-    """Payload sent from the iPhone 13 Apple Shortcut."""
-    raw_text: str = Field(
-        ...,
-        description="The raw text or URL shared from Shopee, Lazada, Taobao, or Pinduoduo.",
-        examples=["Check out this item on Shopee! https://s.shopee.ph/12345abc"],
-    )
-    manual_price: Optional[float] = Field(
-        default=None,
-        description="Optional: manually log a specific price for testing or tracking.",
-    )
-
-
+# ... existing code ...
 class PriceCheckResponse(BaseModel):
     """Structured response returned to the iPhone Shortcut."""
     platform: str
@@ -125,156 +37,267 @@ class PriceCheckResponse(BaseModel):
     title: str
     resolved_url: str
     currency: str
-    current_price: float
-    lowest_price: float
-    highest_price: float
+    current_price: Optional[float]
+    lowest_price: Optional[float]
+    highest_price: Optional[float]
     status_badge: str
     summary_text: str
     chart_url: str
     history_points: int
+    price_source: str
 
 
 # =============================================================================
-# 3. LINK EXTRACTION & PLATFORM PARSING
+# 3. LINK EXTRACTION, LIVE FETCHING & PLATFORM PARSING
 # =============================================================================
-
-def extract_url(raw_text: str) -> Optional[str]:
-    """Extracts the first HTTP/HTTPS URL from messy mobile app share text."""
-    url_pattern = re.compile(r"https?://[^\s\u4e00-\u9fff\"'<>]+")
-    match = url_pattern.search(raw_text)
-    if match:
-        # Strip trailing punctuation that apps sometimes append
-        return match.group(0).rstrip(".,!?;:)")
-    return None
-
-
-def extract_taokouling(raw_text: str) -> Optional[str]:
+# ... existing code ...
+async def fetch_page_and_resolve(short_url: str) -> Tuple[str, str]:
     """
-    Detects Taobao/Tmall 'Taokouling' (淘口令) tokens such as:
-    ￥AbCd1234Ef￥, ₤AbCd1234Ef₤, €AbCd1234Ef€, or (AbCd1234Ef)/.
+    Follows HTTP redirects to convert short mobile links into full product URLs
+    and returns both the resolved URL and the HTML content.
+    If the site blocks the request and SCRAPER_API_KEY is configured, retries via ScraperAPI.
     """
-    tkl_pattern = re.compile(r"([￥¥$€₤₴₳¢¤][A-Za-z0-9]{8,15}[￥¥$€₤₴₳¢¤])")
-    match = tkl_pattern.search(raw_text)
-    if match:
-        return match.group(1)
-    return None
+    resolved_url = short_url
+    html_text = ""
 
-
-async def unshorten_url(short_url: str) -> str:
-    """
-    Follows HTTP redirects to convert short mobile links (e.g., s.shopee.ph,
-    s.lazada.com.ph, e.tb.cn) into their full canonical product URLs.
-    """
     try:
         async with httpx.AsyncClient(
             follow_redirects=True,
-            timeout=10.0,
+            timeout=12.0,
             headers=MOBILE_HEADERS,
         ) as client:
             response = await client.get(short_url)
-            return str(response.url)
+            resolved_url = str(response.url)
+            if response.status_code == 200:
+                html_text = response.text
     except httpx.HTTPError:
-        # If the platform blocks the redirect request, fall back to original URL
-        return short_url
+        pass
+
+    # Detect common anti-bot / captcha walls
+    blocked_markers = ("captcha", "verify", "punish", "robot", "access denied")
+    looks_blocked = (
+        not html_text
+        or len(html_text) < 1500
+        or any(marker in html_text.lower()[:3000] for marker in blocked_markers)
+    )
+
+    # Optional automatic fallback using ScraperAPI (free tier supported)
+    if looks_blocked and SCRAPER_API_KEY:
+        try:
+            proxy_url = (
+                f"https://api.scraperapi.com/"
+                f"?api_key={urllib.parse.quote(SCRAPER_API_KEY)}"
+                f"&url={urllib.parse.quote(resolved_url, safe='')}"
+            )
+            async with httpx.AsyncClient(timeout=25.0) as client:
+                proxy_resp = await client.get(proxy_url)
+                if proxy_resp.status_code == 200 and len(proxy_resp.text) > 1500:
+                    html_text = proxy_resp.text
+        except httpx.HTTPError:
+            pass
+
+    return resolved_url, html_text
 
 
-def identify_platform_and_id(
-    resolved_url: str, raw_text: str
-) -> Tuple[str, str, str]:
+def extract_price_from_text(raw_text: str) -> Optional[float]:
     """
-    Identifies the shopping platform, extracts the unique product ID,
-    and determines the default currency.
+    Extracts a real price directly from the app's shared text if present
+    (e.g., '₱1,299.00', 'PHP 499', '¥89.50').
+    """
+    patterns = [
+        r"(?:₱|PHP|Php|¥|￥|RMB|CNY|RM|SGD|\$)\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)",
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, raw_text)
+        if match:
+            try:
+                value = float(match.group(1).replace(",", ""))
+                if value > 0:
+                    return round(value, 2)
+            except ValueError:
+                continue
+    return None
+
+
+def extract_live_product_info(
+    html_text: str, raw_text: str, platform: str, product_id: str
+) -> Tuple[str, Optional[float], str]:
+    """
+    Extracts the real product title and real live price from the fetched webpage HTML
+    (using JSON-LD, OpenGraph meta tags, and embedded JSON), falling back to share text.
 
     Returns:
-        Tuple of (platform, product_id, currency)
+        Tuple of (title, price, price_source)
     """
-    lower_url = resolved_url.lower()
-    parsed = urllib.parse.urlparse(resolved_url)
-    query_params = urllib.parse.parse_qs(parsed.query)
+    title: Optional[str] = None
+    price: Optional[float] = None
+    price_source = "unavailable"
 
-    # --- 1. SHOPEE ---
-    if "shopee" in lower_url or "shp.ee" in lower_url:
-        # Format A: ...-i.{shop_id}.{item_id}
-        match_dash = re.search(r"-i\.(\d+)\.(\d+)", resolved_url)
-        if match_dash:
-            return "Shopee", f"{match_dash.group(1)}_{match_dash.group(2)}", "PHP"
+    if html_text:
+        # --- Strategy A: JSON-LD structured product data (very reliable on Lazada & web stores) ---
+        ld_matches = re.findall(
+            r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
+            html_text,
+            flags=re.DOTALL | re.IGNORECASE,
+        )
+        for block in ld_matches:
+            try:
+                data = json.loads(block.strip())
+                items = data if isinstance(data, list) else [data]
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    if not title and item.get("name"):
+                        title = html.unescape(str(item["name"])).strip()
+                    offers = item.get("offers")
+                    if isinstance(offers, list) and offers:
+                        offers = offers[0]
+                    if isinstance(offers, dict):
+                        raw_p = offers.get("price") or offers.get("lowPrice")
+                        if raw_p is not None:
+                            val = float(str(raw_p).replace(",", ""))
+                            if val > 0:
+                                price = round(val, 2)
+                                price_source = "live_web_jsonld"
+                                break
+                if price is not None:
+                    break
+            except (json.JSONDecodeError, ValueError, TypeError):
+                continue
 
-        # Format B: /product/{shop_id}/{item_id}
-        match_prod = re.search(r"/product/(\d+)/(\d+)", resolved_url)
-        if match_prod:
-            return "Shopee", f"{match_prod.group(1)}_{match_prod.group(2)}", "PHP"
+        # --- Strategy B: OpenGraph / Meta tags ---
+        if not title:
+            og_title = re.search(
+                r'<meta[^>]+(?:property|name)=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']',
+                html_text,
+                flags=re.IGNORECASE,
+            )
+            if og_title:
+                title = html.unescape(og_title.group(1)).strip()
 
-        # Fallback: hash the short URL so it can still be tracked uniquely
-        fallback_id = hashlib.md5(resolved_url.encode()).hexdigest()[:10]
-        return "Shopee", f"link_{fallback_id}", "PHP"
+        if not title:
+            page_title = re.search(r"<title[^>]*>(.*?)</title>", html_text, flags=re.DOTALL | re.IGNORECASE)
+            if page_title:
+                cleaned = html.unescape(re.sub(r"\s+", " ", page_title.group(1))).strip()
+                # Ignore generic anti-bot or login titles
+                if cleaned and not any(w in cleaned.lower() for w in ("login", "captcha", "verify", "just a moment")):
+                    title = cleaned
 
-    # --- 2. LAZADA ---
-    if "lazada" in lower_url:
-        # Format: ...-i123456789-s987654321.html or ...-i123456789.html
-        match_laz = re.search(r"-i(\d+)", resolved_url)
-        if match_laz:
-            return "Lazada", match_laz.group(1), "PHP"
+        if price is None:
+            meta_price = re.search(
+                r'<meta[^>]+(?:property|name)=["\'](?:product:price:amount|og:price:amount)["\'][^>]+content=["\']([0-9.,]+)["\']',
+                html_text,
+                flags=re.IGNORECASE,
+            )
+            if meta_price:
+                try:
+                    val = float(meta_price.group(1).replace(",", ""))
+                    if val > 0:
+                        price = round(val, 2)
+                        price_source = "live_web_meta"
+                except ValueError:
+                    pass
 
-        fallback_id = hashlib.md5(resolved_url.encode()).hexdigest()[:10]
-        return "Lazada", f"link_{fallback_id}", "PHP"
+        # --- Strategy C: Embedded JSON price fields (Shopee / Lazada / Taobao / PDD) ---
+        if price is None:
+            json_price_patterns = [
+                r'"salePrice"\s*:\s*"?([0-9]+(?:\.[0-9]{1,2})?)"?',
+                r'"price_min"\s*:\s*([0-9]+)',
+                r'"minPrice"\s*:\s*"?([0-9]+(?:\.[0-9]{1,2})?)"?',
+                r'"price"\s*:\s*"?([0-9]+(?:\.[0-9]{1,2})?)"?',
+            ]
+            for pat in json_price_patterns:
+                m = re.search(pat, html_text)
+                if m:
+                    try:
+                        val = float(m.group(1))
+                        # Shopee internal APIs sometimes multiply prices by 100,000
+                        if platform == "Shopee" and val > 10_000_000:
+                            val = val / 100_000.0
+                        if 0.5 <= val <= 5_000_000:
+                            price = round(val, 2)
+                            price_source = "live_web_json"
+                            break
+                    except ValueError:
+                        continue
 
-    # --- 3. TAOBAO / TMALL ---
-    if (
-        "taobao.com" in lower_url
-        or "tmall.com" in lower_url
-        or "tb.cn" in lower_url
-        or extract_taokouling(raw_text) is not None
-    ):
-        # Standard Taobao/Tmall query param ?id=123456789
-        if "id" in query_params and query_params["id"]:
-            return "Taobao", query_params["id"][0], "CNY"
+    # --- Strategy D: Fallback to price included in the mobile app's shared text ---
+    if price is None:
+        text_price = extract_price_from_text(raw_text)
+        if text_price is not None:
+            price = text_price
+            price_source = "share_text"
 
-        # If it's a Taokouling without a resolved numeric ID yet
-        tkl = extract_taokouling(raw_text)
-        if tkl:
-            clean_tkl = re.sub(r"[^A-Za-z0-9]", "", tkl)
-            return "Taobao", f"tkl_{clean_tkl}", "CNY"
+    # Clean up title length for the chart header
+    if title:
+        title = re.sub(r"\s*[\|\-]\s*(Shopee|Lazada|Taobao|Tmall|Pinduoduo).*$", "", title, flags=re.IGNORECASE).strip()
+        if len(title) > 52:
+            title = title[:49] + "..."
+    else:
+        title = f"{platform} Item #{product_id}"
 
-        fallback_id = hashlib.md5(resolved_url.encode()).hexdigest()[:10]
-        return "Taobao", f"link_{fallback_id}", "CNY"
-
-    # --- 4. PINDUODUO ---
-    if "pinduoduo.com" in lower_url or "yangkeduo.com" in lower_url:
-        if "goods_id" in query_params and query_params["goods_id"]:
-            return "Pinduoduo", query_params["goods_id"][0], "CNY"
-
-        match_pdd = re.search(r"goods_id=(\d+)", resolved_url)
-        if match_pdd:
-            return "Pinduoduo", match_pdd.group(1), "CNY"
-
-        fallback_id = hashlib.md5(resolved_url.encode()).hexdigest()[:10]
-        return "Pinduoduo", f"link_{fallback_id}", "CNY"
-
+    return title, price, price_source
+# ... existing code ...
     # --- UNKNOWN PLATFORM ---
     fallback_id = hashlib.md5((resolved_url or raw_text).encode()).hexdigest()[:10]
     return "Unknown", fallback_id, "PHP"
 
 
 # =============================================================================
-# 4. PRICE HISTORY STORAGE & DEMO DATA (PHASE 1)
+# 4. REAL PRICE HISTORY STORAGE & HUGE DISCOUNT ALERTS
 # =============================================================================
 
-def get_or_create_product_history(
+async def send_discount_alert(
+    title: str,
+    platform: str,
+    currency: str,
+    old_price: float,
+    new_price: float,
+    drop_pct: float,
+    resolved_url: str,
+) -> None:
+    """
+    Sends a real-time push notification to your private ntfy.sh channel
+    (so both you and your wife get alerted) when a huge discount is detected.
+    """
+    if not NTFY_TOPIC:
+        return
+
+    message = (
+        f"🔥 HUGE DISCOUNT ({drop_pct:.1f}% OFF) on {platform}!\n"
+        f"{title}\n"
+        f"Now: {currency} {new_price:,.2f} (was {currency} {old_price:,.2f})"
+    )
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            await client.post(
+                f"https://ntfy.sh/{urllib.parse.quote(NTFY_TOPIC)}",
+                content=message.encode("utf-8"),
+                headers={
+                    "Title": f"Price Drop Alert: {drop_pct:.0f}% OFF!",
+                    "Priority": "high",
+                    "Tags": "fire,moneybag",
+                    "Click": resolved_url,
+                },
+            )
+    except httpx.HTTPError:
+        pass
+
+
+def record_and_fetch_real_history(
     platform: str,
     product_id: str,
+    title: str,
     resolved_url: str,
     currency: str,
-    manual_price: Optional[float] = None,
-) -> Tuple[str, List[Dict]]:
+    live_price: Optional[float],
+) -> Tuple[str, List[Dict], Optional[float]]:
     """
-    Retrieves price history for a product from SQLite.
-    For Phase 1 testing: if a product is checked for the very first time,
-    it seeds 7 days of realistic demo price history so your iPhone Shortcut
-    immediately renders a complete chart.
-    (In Phase 2, we replace the demo price generator with live Affiliate API calls.)
+    Saves ONLY real prices into SQLite (no fake demo data) and returns
+    the product title, chronological price history, and previous price (if any).
     """
     now = datetime.utcnow()
-    title = f"{platform} Item #{product_id}"
+    previous_price: Optional[float] = None
 
     with get_db() as conn:
         row = conn.execute(
@@ -283,7 +306,6 @@ def get_or_create_product_history(
         ).fetchone()
 
         if row is None:
-            # Insert new product
             cursor = conn.execute(
                 """
                 INSERT INTO products (platform, product_id, title, resolved_url, currency, created_at)
@@ -292,38 +314,38 @@ def get_or_create_product_history(
                 (platform, product_id, title, resolved_url, currency, now.isoformat()),
             )
             product_db_id = cursor.lastrowid
-
-            # Generate deterministic base price for Phase 1 demo
-            seed_val = int(hashlib.md5(product_id.encode()).hexdigest()[:6], 16)
-            rng = random.Random(seed_val)
-            base_price = manual_price if manual_price else float(rng.randint(180, 2500))
-
-            # Seed 7 days of demo historical points
-            for days_ago in range(6, 0, -1):
-                day_ts = (now - timedelta(days=days_ago)).isoformat()
-                fluctuation = rng.uniform(0.92, 1.15)
-                hist_price = round(base_price * fluctuation, 2)
-                conn.execute(
-                    "INSERT INTO price_history (product_db_id, price, recorded_at) VALUES (?, ?, ?)",
-                    (product_db_id, hist_price, day_ts),
-                )
-
-            # Log today's price
-            conn.execute(
-                "INSERT INTO price_history (product_db_id, price, recorded_at) VALUES (?, ?, ?)",
-                (product_db_id, round(base_price, 2), now.isoformat()),
-            )
         else:
             product_db_id = row["id"]
-            title = row["title"]
-            # If user supplied a new manual price, record it
-            if manual_price is not None:
+            # Update title if we fetched a better real title than the generic placeholder
+            if not title.startswith(f"{platform} Item #") and row["title"] != title:
                 conn.execute(
-                    "INSERT INTO price_history (product_db_id, price, recorded_at) VALUES (?, ?, ?)",
-                    (product_db_id, round(manual_price, 2), now.isoformat()),
+                    "UPDATE products SET title = ?, resolved_url = ? WHERE id = ?",
+                    (title, resolved_url, product_db_id),
                 )
+            else:
+                title = row["title"]
 
-        # Fetch complete chronological price history
+            # Fetch the most recent previous price to detect drops
+            last_row = conn.execute(
+                """
+                SELECT price FROM price_history
+                WHERE product_db_id = ?
+                ORDER BY recorded_at DESC
+                LIMIT 1
+                """,
+                (product_db_id,),
+            ).fetchone()
+            if last_row:
+                previous_price = last_row["price"]
+
+        # Record the real live price if we obtained one
+        if live_price is not None and live_price > 0:
+            conn.execute(
+                "INSERT INTO price_history (product_db_id, price, recorded_at) VALUES (?, ?, ?)",
+                (product_db_id, round(live_price, 2), now.isoformat()),
+            )
+
+        # Fetch complete chronological real price history
         history_rows = conn.execute(
             """
             SELECT price, recorded_at
@@ -337,12 +359,12 @@ def get_or_create_product_history(
         history = [
             {
                 "price": r["price"],
-                "date": r["recorded_at"][5:10],  # Format: MM-DD
+                "date": r["recorded_at"][5:16].replace("T", " "),  # Format: MM-DD HH:MM
             }
             for r in history_rows
         ]
 
-    return title, history
+    return title, history, previous_price
 
 
 # =============================================================================
@@ -350,14 +372,43 @@ def get_or_create_product_history(
 # =============================================================================
 
 def build_chart_url(
-    title: str, currency: str, history: List[Dict]
+    title: str, currency: str, history: List[Dict], subtitle: str = ""
 ) -> str:
     """
     Constructs a QuickChart.io URL that renders a sleek, mobile-friendly
-    PNG price history chart for iOS Quick Look.
+    PNG price history chart (or an honest status card if blocked by anti-bot).
     """
+    if not history:
+        # Honest fallback card when a platform blocks the server with a captcha
+        chart_config = {
+            "type": "bar",
+            "data": {
+                "labels": ["Blocked by App Anti-Bot"],
+                "datasets": [{"label": "No fake data shown", "data": [0]}],
+            },
+            "options": {
+                "plugins": {
+                    "title": {
+                        "display": True,
+                        "text": [
+                            title,
+                            "Could not auto-read live price (anti-bot block).",
+                            "Add a free SCRAPER_API_KEY in Render to bypass.",
+                        ],
+                        "color": "#FBBF24",
+                        "font": {"size": 15, "weight": "bold"},
+                    },
+                    "legend": {"display": False},
+                },
+                "scales": {"x": {"display": False}, "y": {"display": False}},
+            },
+        }
+        encoded_config = urllib.parse.quote(json.dumps(chart_config))
+        return f"https://quickchart.io/chart?c={encoded_config}&w=600&h=300&bkg=%23111827&v=4"
+
     labels = [point["date"] for point in history]
     prices = [point["price"] for point in history]
+    title_lines = [title, subtitle] if subtitle else [title]
 
     chart_config = {
         "type": "line",
@@ -365,7 +416,7 @@ def build_chart_url(
             "labels": labels,
             "datasets": [
                 {
-                    "label": f"Price ({currency})",
+                    "label": f"Real Price ({currency})",
                     "data": prices,
                     "fill": True,
                     "backgroundColor": "rgba(16, 185, 129, 0.18)",
@@ -373,8 +424,8 @@ def build_chart_url(
                     "borderWidth": 3,
                     "pointBackgroundColor": "rgb(255, 255, 255)",
                     "pointBorderColor": "rgb(16, 185, 129)",
-                    "pointRadius": 4,
-                    "tension": 0.3,
+                    "pointRadius": 5,
+                    "tension": 0.25,
                 }
             ],
         },
@@ -382,9 +433,9 @@ def build_chart_url(
             "plugins": {
                 "title": {
                     "display": True,
-                    "text": title,
+                    "text": title_lines,
                     "color": "#F9FAFB",
-                    "font": {"size": 16, "weight": "bold"},
+                    "font": {"size": 15, "weight": "bold"},
                 },
                 "legend": {
                     "labels": {"color": "#D1D5DB"},
@@ -419,8 +470,11 @@ async def health_check():
     """Health check endpoint to verify the server is live."""
     return {
         "status": "online",
+        "version": "2.0.0 (Real Live Prices)",
         "service": "iPhone 13 Price History Tracker",
         "supported_platforms": ["Shopee", "Lazada", "Taobao", "Pinduoduo"],
+        "scraper_api_enabled": bool(SCRAPER_API_KEY),
+        "ntfy_alerts_enabled": bool(NTFY_TOPIC),
         "docs": "/docs",
     }
 
@@ -429,8 +483,8 @@ async def health_check():
 async def check_price(payload: ShareRequest):
     """
     Main endpoint called by the iPhone 13 Apple Shortcut.
-    Accepts raw shared text/URL, parses the platform & ID, logs/fetches history,
-    and returns a summary + QuickChart image URL.
+    Extracts the real live price, records it (no fake data), triggers huge discount
+    alerts if configured, and returns a real price history chart.
     """
     raw_text = payload.raw_text.strip()
     if not raw_text:
@@ -447,37 +501,90 @@ async def check_price(payload: ShareRequest):
                 detail="No valid shopping URL or Taobao Taokouling found in the shared text.",
             )
 
-        # 2. Follow redirects to get the canonical product URL
-        resolved_url = await unshorten_url(extracted_url) if extracted_url else f"taokouling://{tkl}"
+        # 2. Follow redirects and fetch the live product page HTML
+        if extracted_url:
+            resolved_url, html_text = await fetch_page_and_resolve(extracted_url)
+        else:
+            resolved_url, html_text = f"taokouling://{tkl}", ""
 
         # 3. Identify platform and product ID
         platform, product_id, currency = identify_platform_and_id(resolved_url, raw_text)
 
-        # 4. Fetch (or initialize) price history from SQLite
-        title, history = get_or_create_product_history(
+        # 4. Extract real title and real live price
+        title, live_price, price_source = extract_live_product_info(
+            html_text=html_text,
+            raw_text=raw_text,
             platform=platform,
             product_id=product_id,
-            resolved_url=resolved_url,
-            currency=currency,
-            manual_price=payload.manual_price,
         )
 
-        # 5. Compute stats
+        # Allow manual_price override if provided
+        if payload.manual_price is not None and payload.manual_price > 0:
+            live_price = round(payload.manual_price, 2)
+            price_source = "manual_input"
+
+        # 5. Record real price & fetch genuine history
+        title, history, previous_price = record_and_fetch_real_history(
+            platform=platform,
+            product_id=product_id,
+            title=title,
+            resolved_url=resolved_url,
+            currency=currency,
+            live_price=live_price,
+        )
+
+        # 6. Compute real stats and check for huge discounts
+        if not history:
+            status_badge = "⚠️ Blocked by anti-bot — could not read live price."
+            chart_url = build_chart_url(title, currency, [])
+            return PriceCheckResponse(
+                platform=platform,
+                product_id=product_id,
+                title=title,
+                resolved_url=resolved_url,
+                currency=currency,
+                current_price=None,
+                lowest_price=None,
+                highest_price=None,
+                status_badge=status_badge,
+                summary_text=f"{platform} | {status_badge}",
+                chart_url=chart_url,
+                history_points=0,
+                price_source=price_source,
+            )
+
         prices = [h["price"] for h in history]
         current_price = prices[-1]
         lowest_price = min(prices)
         highest_price = max(prices)
 
-        if current_price <= lowest_price:
-            status_badge = "🔥 All-Time Low! Great time to buy."
-        elif current_price <= lowest_price * 1.05:
-            status_badge = "✅ Near Lowest Price."
+        if len(prices) == 1:
+            status_badge = f"📌 Real Price Logged: {currency} {current_price:,.2f} (1st check)"
+        elif previous_price and current_price < previous_price:
+            drop_pct = ((previous_price - current_price) / previous_price) * 100
+            if drop_pct >= DISCOUNT_ALERT_PERCENT:
+                status_badge = f"🔥 HUGE DISCOUNT! Down {drop_pct:.1f}% ({currency} {current_price:,.2f})"
+                await send_discount_alert(
+                    title=title,
+                    platform=platform,
+                    currency=currency,
+                    old_price=previous_price,
+                    new_price=current_price,
+                    drop_pct=drop_pct,
+                    resolved_url=resolved_url,
+                )
+            elif current_price <= lowest_price:
+                status_badge = f"🔥 New All-Time Low! ({currency} {current_price:,.2f})"
+            else:
+                status_badge = f"📉 Dropped {drop_pct:.1f}% ({currency} {current_price:,.2f})"
+        elif current_price <= lowest_price:
+            status_badge = f"✅ Lowest Recorded Price ({currency} {current_price:,.2f})"
         else:
             diff_pct = round(((current_price - lowest_price) / lowest_price) * 100, 1)
-            status_badge = f"⏳ {diff_pct}% above lowest recorded price."
+            status_badge = f"⏳ {diff_pct}% above lowest ({currency} {lowest_price:,.2f})"
 
-        # 6. Build chart URL and human-readable iOS notification summary
-        chart_url = build_chart_url(title, currency, history)
+        # 7. Build chart URL and human-readable summary
+        chart_url = build_chart_url(title, currency, history, subtitle=status_badge)
         summary_text = (
             f"{platform} | {status_badge}\n"
             f"Current: {currency} {current_price:,.2f}\n"
@@ -497,6 +604,7 @@ async def check_price(payload: ShareRequest):
             summary_text=summary_text,
             chart_url=chart_url,
             history_points=len(history),
+            price_source=price_source,
         )
 
     except HTTPException:
@@ -506,33 +614,4 @@ async def check_price(payload: ShareRequest):
             status_code=500,
             detail=f"Failed to process product link: {str(exc)}",
         )
-
-
-@app.post("/check-price/chart")
-async def check_price_chart_redirect(payload: ShareRequest):
-    """
-    Convenience endpoint that redirects directly to the PNG chart image.
-    Useful if you want an ultra-simple 2-step Apple Shortcut.
-    """
-    result = await check_price(payload)
-    return RedirectResponse(url=result.chart_url, status_code=303)
-
-
-@app.get("/tracked")
-async def list_tracked_products():
-    """Returns all products currently saved in your local database."""
-    with get_db() as conn:
-        rows = conn.execute(
-            """
-            SELECT p.platform, p.product_id, p.title, p.currency, p.resolved_url,
-                   MIN(h.price) AS lowest_price,
-                   MAX(h.price) AS highest_price,
-                   COUNT(h.id) AS data_points
-            FROM products p
-            LEFT JOIN price_history h ON p.id = h.product_db_id
-            GROUP BY p.id
-            ORDER BY p.created_at DESC
-            """
-        ).fetchall()
-
-    return {"count": len(rows), "products": [dict(r) for r in rows]}
+# ... existing code ...
