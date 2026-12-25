@@ -37,7 +37,7 @@ from pydantic import BaseModel
 app = FastAPI(
     title="iPhone Price History Tracker API",
     description="Tracks real live prices from Shopee, Lazada, Taobao, and Pinduoduo in Philippine Pesos (PHP).",
-    version="2.1.0",
+    version="2.2.0",
 )
 
 DB_PATH = "price_tracker.db"
@@ -240,8 +240,7 @@ def extract_taokouling(raw_text: str) -> Optional[str]:
 async def fetch_page_and_resolve(short_url: str) -> Tuple[str, str]:
     """
     Follows HTTP redirects to convert short mobile links into full product URLs
-    and returns both the resolved URL and the HTML content.
-    If the site blocks the request and SCRAPER_API_KEY is configured, retries via ScraperAPI.
+    and returns both the resolved URL and the initial HTML content.
     """
     resolved_url = short_url
     html_text = ""
@@ -259,30 +258,36 @@ async def fetch_page_and_resolve(short_url: str) -> Tuple[str, str]:
     except httpx.HTTPError:
         pass
 
-    # Detect common anti-bot / captcha walls
-    blocked_markers = ("captcha", "verify", "punish", "robot", "access denied")
-    looks_blocked = (
-        not html_text
-        or len(html_text) < 1500
-        or any(marker in html_text.lower()[:3000] for marker in blocked_markers)
-    )
-
-    # Optional automatic fallback using ScraperAPI (free tier supported)
-    if looks_blocked and SCRAPER_API_KEY:
-        try:
-            proxy_url = (
-                f"https://api.scraperapi.com/"
-                f"?api_key={urllib.parse.quote(SCRAPER_API_KEY)}"
-                f"&url={urllib.parse.quote(resolved_url, safe='')}"
-            )
-            async with httpx.AsyncClient(timeout=25.0) as client:
-                proxy_resp = await client.get(proxy_url)
-                if proxy_resp.status_code == 200 and len(proxy_resp.text) > 1500:
-                    html_text = proxy_resp.text
-        except httpx.HTTPError:
-            pass
-
     return resolved_url, html_text
+
+
+async def fetch_via_scraperapi(target_url: str, platform: str) -> str:
+    """
+    Fetches a JavaScript-rendered product page through ScraperAPI (render=true)
+    so dynamic prices on Shopee, Lazada, Taobao, and Pinduoduo become visible.
+    """
+    if not SCRAPER_API_KEY:
+        return ""
+
+    params = {
+        "api_key": SCRAPER_API_KEY,
+        "url": target_url,
+        "render": "true",
+    }
+    # Use a Philippine IP for Shopee/Lazada so prices load in PHP
+    if platform in ("Shopee", "Lazada"):
+        params["country_code"] = "ph"
+
+    proxy_url = f"https://api.scraperapi.com/?{urllib.parse.urlencode(params)}"
+    try:
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            resp = await client.get(proxy_url)
+            if resp.status_code == 200 and len(resp.text) > 1000:
+                return resp.text
+    except httpx.HTTPError:
+        pass
+
+    return ""
 
 
 def identify_platform_and_id(resolved_url: str, raw_text: str) -> Tuple[str, str, str]:
@@ -489,6 +494,21 @@ def extract_live_product_info(
                     except ValueError:
                         continue
 
+        # --- Strategy C2: Visible rendered text (crucial for JS-rendered pages from ScraperAPI) ---
+        if price is None:
+            visible_html = re.sub(
+                r"<(script|style|noscript)[^>]*>.*?</\1>",
+                " ",
+                html_text,
+                flags=re.DOTALL | re.IGNORECASE,
+            )
+            visible_text = html.unescape(re.sub(r"<[^>]+>", " ", visible_html))
+            vis_price, vis_curr = extract_price_from_text(visible_text, default_currency)
+            if vis_price is not None and vis_price >= 1.0:
+                price = vis_price
+                detected_currency = vis_curr
+                price_source = "live_web_rendered"
+
     # --- Strategy D: Fallback to price included in the mobile app's shared text ---
     if price is None:
         text_price, text_curr = extract_price_from_text(raw_text, default_currency)
@@ -643,6 +663,11 @@ def build_chart_url(
     PNG price history chart in Philippine Pesos (₱).
     """
     if not history:
+        hint_line = (
+            "ScraperAPI is ON, but this app's login wall hid the price."
+            if SCRAPER_API_KEY
+            else "Add a free SCRAPER_API_KEY in Render to bypass."
+        )
         chart_config = {
             "type": "bar",
             "data": {
@@ -656,7 +681,7 @@ def build_chart_url(
                         "text": [
                             title,
                             "Could not auto-read live price (anti-bot block).",
-                            "Add a free SCRAPER_API_KEY in Render to bypass.",
+                            hint_line,
                         ],
                         "color": "#FBBF24",
                         "font": {"size": 15, "weight": "bold"},
@@ -739,7 +764,7 @@ async def health_check():
     rates = await get_php_exchange_rates()
     return {
         "status": "online",
-        "version": "2.1.0 (All Prices in Philippine Pesos ₱)",
+        "version": "2.2.0 (All Prices in Philippine Pesos ₱ + JS Render)",
         "service": "iPhone 13 Price History Tracker",
         "display_currency": "PHP",
         "live_cny_to_php_rate": rates.get("CNY"),
@@ -790,6 +815,24 @@ async def check_price(payload: ShareRequest):
             product_id=product_id,
             default_currency=default_currency,
         )
+
+        # 4b. If no price was found yet and ScraperAPI is configured, retry with JS rendering
+        if raw_price is None and SCRAPER_API_KEY and extracted_url:
+            # Avoid sending a captcha/login redirect URL to ScraperAPI; use original link instead
+            target_url = (
+                extracted_url
+                if any(w in resolved_url.lower() for w in ("verify", "captcha", "login"))
+                else resolved_url
+            )
+            rendered_html = await fetch_via_scraperapi(target_url, platform)
+            if rendered_html:
+                title, raw_price, detected_currency, price_source = extract_live_product_info(
+                    html_text=rendered_html,
+                    raw_text=raw_text,
+                    platform=platform,
+                    product_id=product_id,
+                    default_currency=default_currency,
+                )
 
         # Allow manual_price override (assumed already in PHP)
         live_price_php: Optional[float] = None
